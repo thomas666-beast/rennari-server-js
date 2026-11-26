@@ -1,16 +1,29 @@
+import { createServer } from 'node:http';
 import { WebSocketServer } from 'ws';
 import {
   encodeFrame,
   decodeFrame,
   validEventName,
 } from './protocol.js';
+import { validTokenFormat, tokensMatch, parseBearer } from './auth.js';
 
 const DEFAULT_MAX_BYTES = 64 * 1024;
 const DEFAULT_RECOVERY_WINDOW = 120;
+const DEFAULT_AUTH_TIMEOUT = 5000;
+const MAX_PREAUTH_FRAMES = 100;
+const CLOSE_UNAUTHORIZED = 4001;
 
 export class RennariServer {
   constructor(opts = {}) {
+    // Layer 1: shared app token (header in Node, auth frame in browsers).
+    this.appToken = opts.appToken ?? null;
+    // Layer 2 (optional): developer callback, authCb(req, { token, auth }).
     this.authCb = opts.authCb ?? null;
+    this.authTimeout = opts.authTimeout ?? DEFAULT_AUTH_TIMEOUT;
+    this.allowedOrigins = Array.isArray(opts.allowedOrigins)
+      ? new Set(opts.allowedOrigins)
+      : null;
+
     this.serializer = opts.serializer ?? 'msgpack';
     this.maxBytes = opts.maxBytes ?? DEFAULT_MAX_BYTES;
     this.recovery = opts.recovery ?? false;
@@ -24,12 +37,67 @@ export class RennariServer {
 
     this._connections = new Map();
     this._sessions = new Map();
+    this._preauth = new Set();
     this._nextId = 0;
     this._timers = new Set();
+    this._wss = null;
+    this._mockOn = false;
 
     this._connectCb = null;
     this._disconnectCb = null;
     this._errorCb = null;
+  }
+
+  // Builds a server from a validated config (see loadConfig).
+  // `extra` adds or overrides constructor options, for example authCb.
+  static fromConfig(config, extra = {}) {
+    return new this({
+      appToken: config.TOKEN_APP,
+      serializer: config.SERIALIZER,
+      recovery: config.RECOVERY,
+      allowedOrigins: config.ALLOWED_ORIGINS?.length ? config.ALLOWED_ORIGINS : null,
+      ...extra,
+    });
+  }
+
+  // Starts an HTTP server with this WebSocket endpoint and GET /health.
+  // Stops cleanly on Ctrl-C and SIGTERM unless { signals: false } is passed.
+  // Resolves with the http.Server once it is listening.
+  listen(config = {}, { signals = true } = {}) {
+    const host = config.HOST ?? '127.0.0.1';
+    const port = config.PORT ?? 3000;
+    const path = config.PATH ?? '/ws';
+
+    const httpServer = createServer((req, res) => {
+      if (req.url === '/health') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"ok":true}');
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    this.attach(httpServer, path);
+
+    if (signals) {
+      const stop = () => {
+        this.close();
+        httpServer.close(() => process.exit(0));
+        httpServer.closeAllConnections?.();
+        setTimeout(() => process.exit(0), 3000).unref();
+      };
+      process.once('SIGINT', stop);
+      process.once('SIGTERM', stop);
+    }
+
+    return new Promise((resolve, reject) => {
+      httpServer.once('error', reject);
+      httpServer.listen(port, host, () => {
+        httpServer.off('error', reject);
+        this._log('info', `Rennari server listening on ws://${host}:${httpServer.address().port}${path}`);
+        resolve(httpServer);
+      });
+    });
   }
 
   namespace(name) {
@@ -53,11 +121,16 @@ export class RennariServer {
   close() {
     for (const t of this._timers) clearTimeout(t);
     this._timers.clear();
+    for (const ws of this._preauth) {
+      try { ws.close(1001, 'server shutting down'); } catch (_e) {}
+    }
+    this._preauth.clear();
     for (const conn of this._connections.values()) {
       try { conn.ws.close(1001, 'server shutting down'); } catch (_e) {}
     }
     this._connections.clear();
     this._sessions.clear();
+    if (this._wss) { this._wss.close(); this._wss = null; }
   }
 
   _makeNamespace(name) {
@@ -168,43 +241,156 @@ export class RennariServer {
     return this._sessions.get(conn.sessionId) ?? null;
   }
 
-  async _authenticate(req) {
-    if (this._mockEnabled()) {
-      return { id: `mock-${Math.floor(Math.random() * 1e9)}`, mock: true };
+  // Layer 2. Without an authCb, layer 1 alone is enough and the identity has no id.
+  async _resolveIdentity(req, info) {
+    if (!this.authCb) return {};
+    try {
+      const identity = await this.authCb(req, info);
+      return identity || null;
+    } catch (e) {
+      this._log('error', `authCb failed: ${e.message}`);
+      return null;
     }
-    if (!this.authCb) {
-      throw new Error('no authCb configured and mock disabled');
-    }
-    const identity = await this.authCb(req);
-    return identity || null;
   }
 
   attach(httpServer, path = '/ws') {
-    const wss = new WebSocketServer({ noServer: true });
+    this._mockOn = this._mockEnabled();
+    if (!this._mockOn && !validTokenFormat(this.appToken)) {
+      throw new Error(
+        'appToken is required: 32-256 characters from A-Za-z0-9._~- ' +
+        '(or enable mock mode for development)'
+      );
+    }
+    if (!this.allowedOrigins) {
+      this._log('warn', 'allowedOrigins is not set: the browser Origin header is not checked');
+    }
+
+    const wss = new WebSocketServer({ noServer: true, maxPayload: this.maxBytes });
+    this._wss = wss;
 
     httpServer.on('upgrade', (req, socket, head) => {
-      const url = new URL(req.url, 'http://localhost');
-      if (url.pathname !== path) return;
+      let pathname;
+      try { pathname = new URL(req.url, 'http://localhost').pathname; }
+      catch (_e) { socket.destroy(); return; }
 
-      this._authenticate(req)
-        .then((identity) => {
-          if (!identity) {
-            socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-            socket.destroy();
-            return;
-          }
-          wss.handleUpgrade(req, socket, head, (ws) => {
-            this._onConnection(ws, identity);
-          });
-        })
-        .catch((e) => {
-          this._log('error', `auth failed: ${e.message}`);
-          socket.write('HTTP/1.1 500 Internal Server Error\r\n\r\n');
+      if (pathname !== path) {
+        // Answer only when no other upgrade handler could serve this path.
+        if (httpServer.listenerCount('upgrade') === 1) {
+          socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
           socket.destroy();
-        });
+        }
+        return;
+      }
+
+      const origin = req.headers.origin;
+      if (this.allowedOrigins && origin !== undefined && !this.allowedOrigins.has(origin)) {
+        this._log('warn', 'connection rejected: origin not allowed');
+        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
+      wss.handleUpgrade(req, socket, head, (ws) => this._gate(ws, req));
     });
 
     return wss;
+  }
+
+  // Authentication gate. Nothing is sent and no handler runs before it succeeds.
+  _gate(ws, req) {
+    ws.on('error', (err) => this._log('warn', `ws error: ${err.message}`));
+
+    if (this._mockOn) {
+      this._onConnection(ws, { id: `mock-${Math.floor(Math.random() * 1e9)}`, mock: true });
+      return;
+    }
+
+    const headerApp = req.headers['x-rennari-app-token'];
+    const headerBearer = parseBearer(req.headers.authorization);
+
+    if (headerApp !== undefined && !tokensMatch(headerApp, this.appToken)) {
+      this._log('warn', 'connection rejected: bad app token');
+      ws.close(CLOSE_UNAUTHORIZED, 'unauthorized');
+      return;
+    }
+
+    let phase = headerApp !== undefined ? 'authenticating' : 'waiting';
+    let timer = null;
+    const queue = [];
+
+    const cleanup = () => {
+      if (timer) { clearTimeout(timer); this._timers.delete(timer); timer = null; }
+      this._preauth.delete(ws);
+      ws.off('message', onMessage);
+      ws.off('close', onClose);
+    };
+
+    const reject = (reason) => {
+      phase = 'closed';
+      cleanup();
+      this._log('warn', `connection rejected: ${reason}`);
+      try { ws.close(CLOSE_UNAUTHORIZED, reason); } catch (_e) {}
+    };
+
+    const finish = async (creds) => {
+      phase = 'authenticating';
+      if (!tokensMatch(creds.appToken, this.appToken)) return reject('unauthorized');
+      const identity = await this._resolveIdentity(req, {
+        token: creds.bearer,
+        auth: creds.auth,
+      });
+      if (phase === 'closed' || ws.readyState !== 1) { cleanup(); return; }
+      if (!identity) return reject('unauthorized');
+      phase = 'done';
+      cleanup();
+      const id = this._onConnection(ws, identity);
+      for (const bytes of queue) this._onMessage(id, bytes);
+    };
+
+    const onMessage = (bytes) => {
+      if (phase === 'authenticating') {
+        if (queue.length >= MAX_PREAUTH_FRAMES) {
+          phase = 'closed';
+          cleanup();
+          ws.close(1008, 'too many frames before authentication');
+          return;
+        }
+        queue.push(bytes);
+        return;
+      }
+      if (phase !== 'waiting') return;
+
+      if (timer) { clearTimeout(timer); this._timers.delete(timer); timer = null; }
+      const frame = decodeFrame(new Uint8Array(bytes), {
+        serializer: this.serializer,
+        max_bytes: this.maxBytes,
+      });
+      const d = frame && frame.e === 'auth' && frame.d
+        && typeof frame.d === 'object' && !Array.isArray(frame.d) ? frame.d : null;
+      if (!d) return reject('unauthorized');
+
+      const { app_token: appToken, ...auth } = d;   // app token goes no further
+      finish({ appToken, bearer: auth.token, auth }).catch((e) => {
+        this._log('error', `authentication failed: ${e.message}`);
+        reject('unauthorized');
+      });
+    };
+
+    const onClose = () => { phase = 'closed'; cleanup(); };
+
+    this._preauth.add(ws);
+    ws.on('message', onMessage);
+    ws.on('close', onClose);
+
+    if (phase === 'waiting') {
+      timer = setTimeout(() => reject('auth_timeout'), this.authTimeout);
+      this._timers.add(timer);
+    } else {
+      finish({ appToken: headerApp, bearer: headerBearer, auth: {} }).catch((e) => {
+        this._log('error', `authentication failed: ${e.message}`);
+        reject('unauthorized');
+      });
+    }
   }
 
   _onConnection(ws, identity) {
@@ -235,16 +421,17 @@ export class RennariServer {
 
     this.namespace('/').attach(id);
 
+    // Attach listeners first so no inbound frame is lost.
+    ws.on('message', (bytes) => this._onMessage(id, bytes));
+    ws.on('close', (code, reason) => this._onClose(id, code, reason));
+
     if (this.recovery) {
       this._sendToConnection(id, 'rennari_session', { id: sessionId });
     }
 
     this._log('info', `connection opened (${identity.id ?? 'anonymous'})`);
     this._fire('connect', { id }, identity);
-
-    ws.on('message', (bytes) => this._onMessage(id, bytes));
-    ws.on('close', (code, reason) => this._onClose(id, code, reason));
-    ws.on('error', (err) => this._log('warn', `ws error: ${err.message}`));
+    return id;
   }
 
   _onMessage(id, bytes) {
@@ -261,6 +448,12 @@ export class RennariServer {
     }
 
     const { e: event, d: data, id: fid } = frame;
+
+    // Reserved: a client that sends auth after the gate (header plus auth option).
+    if (event === 'auth') {
+      this._log('debug', 'ignoring auth frame on an authenticated connection');
+      return;
+    }
 
     if (event === 'rennari_resume') {
       return this._handleResume(id, data);
@@ -317,14 +510,15 @@ export class RennariServer {
     if (!this.recovery) return this._close(newId, 4006, 'recovery disabled');
     data = data ?? {};
     const sid = data.session_id ?? '';
-    let offset = Number.isInteger(data.offset) ? data.offset : -1;
+    const offset = Number.isInteger(data.offset) ? data.offset : -1;
 
+    const conn = this._connections.get(newId);
     const sess = this._sessions.get(sid);
-    if (!sess || !sess.offline) {
+    const sameIdentity = this._mockOn || (sess && sess.identity?.id === conn.identity?.id);
+    if (!sess || !sess.offline || !sameIdentity) {
       return this._sendToConnection(newId, 'rennari_resume_failed', { reason: 'unknown_session' });
     }
 
-    const conn = this._connections.get(newId);
     this._sessions.delete(conn.sessionId);
     if (sess.connId && sess.connId !== newId) this._connections.delete(sess.connId);
 
@@ -358,7 +552,7 @@ export class RennariServer {
     });
   }
 
-  _onClose(id, code, reason) {
+  _onClose(id, _code, _reason) {
     const conn = this._connections.get(id);
     if (!conn) return;
 
@@ -415,6 +609,7 @@ export class RennariServer {
     return {
       id,
       namespace: nspName,
+      identity: self._connections.get(id)?.identity ?? null,
       join(room) { self.namespace(nspName).join(id, room); return this; },
       leave(room) { self.namespace(nspName).leave(id, room); return this; },
       membersOf(room) { return self.namespace(nspName).membersOf(room); },
